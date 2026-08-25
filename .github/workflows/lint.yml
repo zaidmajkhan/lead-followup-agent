@@ -23,3 +23,9 @@ jobs:
 
       - name: Black (format check)
         run: black --check .
+
+      - name: Install project deps
+        run: pip install -r requirements.txt
+
+      - name: Unit tests
+        run: python -m unittest discover -s . -p 'test_*.py' -v

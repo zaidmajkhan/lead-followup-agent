@@ -3,7 +3,8 @@
 credentials.json
 token.json
 
-# Lead data & generated logs (may contain personal info)
+# Sponsor / lead data & generated logs (may contain personal info)
+sponsors.json
 leads.json
 sent.json
 *.log
