@@ -1,0 +1,47 @@
+[
+  {
+    "contact_name": "Jordan Patel",
+    "sponsor_name": "Apex Battery Systems",
+    "email": "jordan@example.com",
+    "ask_tier": "Gold",
+    "status": "not_contacted",
+    "follow_up_date": null,
+    "notes": "Designs EV battery modules. Strong fit for our accumulator; pitch Gold (logo on car, factory visit, recruiting night)."
+  },
+  {
+    "contact_name": "Priya Nair",
+    "sponsor_name": "Northwind Machining",
+    "email": "priya@example.com",
+    "ask_tier": "In-kind",
+    "status": "follow_up",
+    "follow_up_date": "2026-08-20",
+    "notes": "Local CNC shop. Previously discussed machining uprights and a small cash Bronze add-on. Follow up on the quote."
+  },
+  {
+    "contact_name": "Chris Alvarez",
+    "sponsor_name": "Helix Embedded Tools",
+    "email": "chris@example.com",
+    "ask_tier": "Silver",
+    "status": "contacted",
+    "follow_up_date": "2026-09-08",
+    "notes": "Makes CAN/diagnostics software. First email sent; wait for the scheduled follow-up date."
+  },
+  {
+    "contact_name": "Samira Haddad",
+    "sponsor_name": "River City Tires",
+    "email": "samira@example.com",
+    "ask_tier": "Bronze",
+    "status": "committed",
+    "follow_up_date": null,
+    "notes": "Already supplying a set of Hoosier-equivalent tires for the season. Do not re-ask."
+  },
+  {
+    "contact_name": "Evan Brooks",
+    "sponsor_name": "Summit Logistics",
+    "email": "evan@example.com",
+    "ask_tier": "Silver",
+    "status": "declined",
+    "follow_up_date": null,
+    "notes": "Passed this season (budget freeze). Eligible to revisit next year — keep as declined for now."
+  }
+]

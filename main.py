@@ -1,10 +1,12 @@
-"""Lead Follow-Up Agent.
+"""Sponsor Outreach Agent.
 
-Generates personalized follow-up emails for sales leads using the Anthropic
-Claude API and (optionally) sends them through the Gmail API.
+Generates personalized sponsorship emails for a Formula SAE Electric team using
+the Anthropic Claude API and (optionally) sends them through the Gmail API.
 
-Leads are read from a JSON file (``leads.json`` by default). Use ``--dry-run``
-to preview generated emails without sending anything.
+Sponsors are read from a JSON file (``sponsors.json`` by default). Each record
+tracks contact info, ask tier, pipeline status, and an optional follow-up date.
+Use ``--dry-run`` to preview generated emails without sending, or ``--status``
+to print the pipeline without calling Claude or Gmail.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass
+from datetime import date, timedelta
 from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any
@@ -30,16 +33,31 @@ from googleapiclient.discovery import build
 
 load_dotenv()
 
-logger = logging.getLogger("lead_followup_agent")
+logger = logging.getLogger("sponsor_outreach_agent")
 
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.send"]
 
-DEFAULT_LEADS_FILE = "leads.json"
+DEFAULT_SPONSORS_FILE = "sponsors.json"
 DEFAULT_SENT_LOG = "sent.json"
 CREDENTIALS_FILE = "credentials.json"
 TOKEN_FILE = "token.json"
 
-REQUIRED_LEAD_FIELDS = ("name", "business_name", "email", "inquiry")
+REQUIRED_SPONSOR_FIELDS = (
+    "contact_name",
+    "sponsor_name",
+    "email",
+    "ask_tier",
+    "status",
+)
+OPTIONAL_SPONSOR_FIELDS = ("follow_up_date", "notes")
+
+# Pipeline statuses. Terminal states are never emailed.
+ACTIVE_STATUSES = frozenset({"not_contacted", "contacted", "follow_up"})
+TERMINAL_STATUSES = frozenset({"committed", "declined"})
+VALID_STATUSES = ACTIVE_STATUSES | TERMINAL_STATUSES
+
+# contacted / follow_up may be re-emailed once the follow-up date is due.
+FOLLOW_UP_STATUSES = frozenset({"contacted", "follow_up"})
 
 
 @dataclass(frozen=True)
@@ -49,21 +67,32 @@ class Config:
     model: str
     max_tokens: int
     signature_name: str
-    company_name: str
+    signature_role: str
+    team_name: str
     send_delay_seconds: float
-    leads_file: Path
+    follow_up_days: int
+    sponsors_file: Path
     sent_log: Path
     dry_run: bool
+    status_only: bool
 
     @property
     def system_prompt(self) -> str:
+        team = self.team_name or "our Formula SAE Electric team"
+        role_line = f"{self.signature_name}"
+        if self.signature_role:
+            role_line += f"\n{self.signature_role}"
+        if self.team_name:
+            role_line += f"\n{self.team_name}"
         return (
-            "You are a professional sales assistant. Write short, warm, and polished "
-            "follow-up emails for leads who have inquired about our services. "
+            "You write outreach emails for a university Formula SAE Electric student team "
+            f"({team}). You are a student on Sponsor Relations, not a salesperson. "
+            "Write short, warm, and professional emails that make a specific sponsorship ask. "
+            "Do not use hype, urgency tactics, or generic 'synergy' language. "
             "Keep every email under 150 words. "
-            "End the email with exactly this sign-off on its own line, nothing else after it:\n\n"
-            f"Warm regards,\n{self.signature_name}\n\n"
-            "Do not add any name, company name, phone number, email address, or any other "
+            "End the email with exactly this sign-off on its own lines, nothing else after it:\n\n"
+            f"Warm regards,\n{role_line}\n\n"
+            "Do not add any name, phone number, email address, or any other "
             "placeholder or contact details after the sign-off. "
             "Write the complete email — no placeholders of any kind."
         )
@@ -72,17 +101,25 @@ class Config:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="Generate and send personalized follow-up emails for sales leads.",
+        description=(
+            "Generate and send personalized sponsor outreach emails for a Formula SAE team."
+        ),
     )
     parser.add_argument(
-        "--leads",
-        default=os.getenv("LEADS_FILE", DEFAULT_LEADS_FILE),
-        help=f"Path to the leads JSON file (default: {DEFAULT_LEADS_FILE}).",
+        "--sponsors",
+        default=os.getenv("SPONSORS_FILE", DEFAULT_SPONSORS_FILE),
+        help=f"Path to the sponsors JSON file (default: {DEFAULT_SPONSORS_FILE}).",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Generate and print emails without sending them.",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        dest="status_only",
+        help="Print the sponsor pipeline (tier, status, follow-up date) and exit.",
     )
     parser.add_argument(
         "--model",
@@ -111,29 +148,45 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def build_config(args: argparse.Namespace) -> Config:
     """Build a :class:`Config` from parsed args and environment variables."""
+    team_name = os.getenv("TEAM_NAME") or os.getenv("COMPANY_NAME", "")
     return Config(
         model=args.model,
         max_tokens=int(os.getenv("MAX_TOKENS", "512")),
         signature_name=os.getenv("SIGNATURE_NAME", "The Team"),
-        company_name=os.getenv("COMPANY_NAME", ""),
+        signature_role=os.getenv("SIGNATURE_ROLE", "Sponsor Relations"),
+        team_name=team_name,
         send_delay_seconds=args.delay,
-        leads_file=Path(args.leads),
+        follow_up_days=int(os.getenv("FOLLOW_UP_DAYS", "14")),
+        sponsors_file=Path(args.sponsors),
         sent_log=Path(args.sent_log),
         dry_run=args.dry_run,
+        status_only=args.status_only,
     )
 
 
-def load_leads(path: Path) -> list[dict[str, Any]]:
-    """Load and validate leads from a JSON file.
+def parse_optional_date(value: Any, *, field: str = "follow_up_date") -> date | None:
+    """Parse a YYYY-MM-DD string, or return None if the value is empty."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a YYYY-MM-DD string, not {type(value).__name__}.")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field} {value!r}; use YYYY-MM-DD.") from exc
+
+
+def load_sponsors(path: Path) -> list[dict[str, Any]]:
+    """Load and validate sponsors from a JSON file.
 
     Raises:
-        FileNotFoundError: if the leads file does not exist.
-        ValueError: if the file is malformed or a lead is missing fields.
+        FileNotFoundError: if the sponsors file does not exist.
+        ValueError: if the file is malformed or a sponsor is missing fields.
     """
     if not path.exists():
         raise FileNotFoundError(
-            f"Leads file not found: {path}. Copy leads.example.json to {path} "
-            "and add your leads."
+            f"Sponsors file not found: {path}. Copy sponsors.example.json to {path} "
+            "and add your sponsors."
         )
 
     try:
@@ -142,19 +195,31 @@ def load_leads(path: Path) -> list[dict[str, Any]]:
         raise ValueError(f"Could not parse {path}: {exc}") from exc
 
     if not isinstance(data, list):
-        raise ValueError(f"{path} must contain a JSON array of lead objects.")
+        raise ValueError(f"{path} must contain a JSON array of sponsor objects.")
 
-    for index, lead in enumerate(data):
-        if not isinstance(lead, dict):
-            raise ValueError(f"Lead #{index + 1} in {path} is not an object.")
-        missing = [field for field in REQUIRED_LEAD_FIELDS if not lead.get(field)]
+    for index, sponsor in enumerate(data):
+        if not isinstance(sponsor, dict):
+            raise ValueError(f"Sponsor #{index + 1} in {path} is not an object.")
+        missing = [field for field in REQUIRED_SPONSOR_FIELDS if not sponsor.get(field)]
         if missing:
             raise ValueError(
-                f"Lead #{index + 1} in {path} is missing required field(s): "
+                f"Sponsor #{index + 1} in {path} is missing required field(s): "
                 f"{', '.join(missing)}."
             )
+        status = sponsor["status"]
+        if status not in VALID_STATUSES:
+            raise ValueError(
+                f"Sponsor #{index + 1} in {path} has invalid status {status!r}. "
+                f"Expected one of: {', '.join(sorted(VALID_STATUSES))}."
+            )
+        parse_optional_date(sponsor.get("follow_up_date"))
 
     return data
+
+
+def save_sponsors(path: Path, sponsors: list[dict[str, Any]]) -> None:
+    """Write the sponsor list back to disk (status / follow-up updates)."""
+    path.write_text(json.dumps(sponsors, indent=2) + "\n", encoding="utf-8")
 
 
 def load_sent_log(path: Path) -> set[str]:
@@ -169,7 +234,7 @@ def load_sent_log(path: Path) -> set[str]:
         return set()
 
 
-def record_sent(path: Path, lead: dict[str, Any], subject: str) -> None:
+def record_sent(path: Path, sponsor: dict[str, Any], subject: str) -> None:
     """Append a sent record to the sent log."""
     records: list[dict[str, Any]] = []
     if path.exists():
@@ -179,14 +244,102 @@ def record_sent(path: Path, lead: dict[str, Any], subject: str) -> None:
             records = []
     records.append(
         {
-            "email": lead["email"],
-            "name": lead["name"],
-            "business_name": lead["business_name"],
+            "email": sponsor["email"],
+            "contact_name": sponsor["contact_name"],
+            "sponsor_name": sponsor["sponsor_name"],
+            "ask_tier": sponsor["ask_tier"],
+            "status": sponsor["status"],
             "subject": subject,
             "sent_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
     )
-    path.write_text(json.dumps(records, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+
+
+def mark_contacted(sponsor: dict[str, Any], follow_up_days: int, today: date) -> None:
+    """Update a sponsor record after a successful send.
+
+    Sets status to ``contacted`` and, when ``follow_up_days`` is positive, schedules
+    the next follow-up date.
+    """
+    sponsor["status"] = "contacted"
+    if follow_up_days > 0:
+        sponsor["follow_up_date"] = (today + timedelta(days=follow_up_days)).isoformat()
+
+
+def skip_reason(
+    sponsor: dict[str, Any],
+    already_sent: set[str],
+    today: date,
+    *,
+    dry_run: bool,
+) -> str | None:
+    """Return a human-readable skip reason, or None if this sponsor is due."""
+    status = sponsor["status"]
+    if status in TERMINAL_STATUSES:
+        return f"status is {status}"
+
+    follow_up = parse_optional_date(sponsor.get("follow_up_date"))
+    if follow_up is not None and follow_up > today:
+        return f"next follow-up is {follow_up.isoformat()}"
+
+    if dry_run:
+        return None
+
+    if sponsor["email"] in already_sent and status not in FOLLOW_UP_STATUSES:
+        return f"already contacted at {sponsor['email']}"
+
+    if sponsor["email"] in already_sent and status == "contacted" and follow_up is None:
+        return f"already contacted at {sponsor['email']}; no follow-up date set"
+
+    return None
+
+
+def is_follow_up(sponsor: dict[str, Any]) -> bool:
+    """True when this send is a follow-up rather than first outreach."""
+    return sponsor["status"] in FOLLOW_UP_STATUSES
+
+
+def sponsor_label(sponsor: dict[str, Any]) -> str:
+    """Short log label for a sponsor record."""
+    return f"{sponsor['contact_name']} ({sponsor['sponsor_name']})"
+
+
+def format_status_report(sponsors: list[dict[str, Any]], today: date) -> str:
+    """Render a plain-text pipeline table for ``--status``."""
+    headers = ("Sponsor", "Tier", "Status", "Follow-up", "Due?", "Contact")
+    rows: list[tuple[str, str, str, str, str, str]] = []
+    due_count = 0
+    for sponsor in sponsors:
+        follow = sponsor.get("follow_up_date") or "—"
+        reason = skip_reason(sponsor, already_sent=set(), today=today, dry_run=True)
+        due = reason is None
+        if due:
+            due_count += 1
+        rows.append(
+            (
+                str(sponsor["sponsor_name"]),
+                str(sponsor["ask_tier"]),
+                str(sponsor["status"]),
+                str(follow),
+                "yes" if due else "no",
+                str(sponsor["contact_name"]),
+            )
+        )
+
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    def fmt(cols: tuple[str, ...]) -> str:
+        return "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(cols))
+
+    lines = [fmt(headers), "  ".join("-" * w for w in widths)]
+    lines.extend(fmt(row) for row in rows)
+    lines.append("")
+    lines.append(f"{len(sponsors)} sponsor(s) · {due_count} due for outreach today.")
+    return "\n".join(lines)
 
 
 def get_gmail_service():  # noqa: ANN201 - googleapiclient resource has no stable type
@@ -223,8 +376,20 @@ def send_email(service: Any, to: str, subject: str, body: str) -> None:
     service.users().messages().send(userId="me", body={"raw": raw}).execute()
 
 
-def generate_email(client: anthropic.Anthropic, config: Config, lead: dict[str, Any]) -> str:
-    """Generate a follow-up email body for a single lead."""
+def generate_email(client: anthropic.Anthropic, config: Config, sponsor: dict[str, Any]) -> str:
+    """Generate an outreach email body for a single sponsor."""
+    kind = "follow-up" if is_follow_up(sponsor) else "first-contact"
+    notes = sponsor.get("notes") or "No extra context provided."
+    team = config.team_name or "our Formula SAE Electric team"
+    instruction = (
+        "This is a first outreach. Briefly introduce the team, make a specific "
+        f"{sponsor['ask_tier']} ask, and propose one clear next step (a short call or reply)."
+        if kind == "first-contact"
+        else (
+            "This is a follow-up. Assume they already received an earlier note. "
+            "Be shorter, restate the specific ask, and make it easy to say yes or no."
+        )
+    )
     response = client.messages.create(
         model=config.model,
         max_tokens=config.max_tokens,
@@ -233,10 +398,14 @@ def generate_email(client: anthropic.Anthropic, config: Config, lead: dict[str, 
             {
                 "role": "user",
                 "content": (
-                    f"Write a follow-up email for this lead:\n"
-                    f"Name: {lead['name']}\n"
-                    f"Business: {lead['business_name']}\n"
-                    f"They inquired about: {lead['inquiry']}"
+                    f"Write a {kind} sponsor outreach email for this Formula SAE Electric team.\n"
+                    f"Team: {team}\n"
+                    f"Contact: {sponsor['contact_name']}\n"
+                    f"Sponsor: {sponsor['sponsor_name']}\n"
+                    f"Ask tier: {sponsor['ask_tier']}\n"
+                    f"Current status: {sponsor['status']}\n"
+                    f"Context / notes: {notes}\n\n"
+                    f"{instruction}"
                 ),
             }
         ],
@@ -244,11 +413,15 @@ def generate_email(client: anthropic.Anthropic, config: Config, lead: dict[str, 
     return response.content[0].text
 
 
-def build_subject(config: Config, lead: dict[str, Any]) -> str:
-    """Build the email subject line for a lead."""
-    if config.company_name:
-        return f"Following up – {lead['business_name']} × {config.company_name}"
-    return f"Following up – {lead['business_name']}"
+def build_subject(config: Config, sponsor: dict[str, Any]) -> str:
+    """Build the email subject line for a sponsor."""
+    follow = "Follow-up: " if is_follow_up(sponsor) else ""
+    if config.team_name:
+        return (
+            f"{follow}{config.team_name} × {sponsor['sponsor_name']} — "
+            f"{sponsor['ask_tier']} partnership"
+        )
+    return f"{follow}{sponsor['sponsor_name']} — {sponsor['ask_tier']} sponsorship"
 
 
 def configure_logging(level: str) -> None:
@@ -260,10 +433,16 @@ def configure_logging(level: str) -> None:
     )
 
 
-def run(config: Config) -> int:
+def run(config: Config, today: date | None = None) -> int:
     """Execute the full generate/send pipeline. Returns a process exit code."""
-    leads = load_leads(config.leads_file)
-    already_sent = set() if config.dry_run else load_sent_log(config.sent_log)
+    today = today or date.today()
+    sponsors = load_sponsors(config.sponsors_file)
+
+    if config.status_only:
+        print(format_status_report(sponsors, today))
+        return 0
+
+    already_sent: set[str] = set() if config.dry_run else load_sent_log(config.sent_log)
 
     claude = anthropic.Anthropic()
     gmail = None if config.dry_run else get_gmail_service()
@@ -273,38 +452,47 @@ def run(config: Config) -> int:
     failed_count = 0
 
     mode = "DRY RUN — no emails will be sent" if config.dry_run else "LIVE"
-    logger.info("Starting (%s). %d lead(s) loaded from %s.", mode, len(leads), config.leads_file)
+    logger.info(
+        "Starting (%s). %d sponsor(s) loaded from %s.",
+        mode,
+        len(sponsors),
+        config.sponsors_file,
+    )
 
-    for lead in leads:
-        label = f"{lead['name']} ({lead['business_name']})"
-
-        if lead["email"] in already_sent:
-            logger.info("Skipping %s — already contacted at %s.", label, lead["email"])
+    for sponsor in sponsors:
+        label = sponsor_label(sponsor)
+        reason = skip_reason(sponsor, already_sent, today, dry_run=config.dry_run)
+        if reason:
+            logger.info("Skipping %s — %s.", label, reason)
             skipped_count += 1
             continue
 
         try:
-            logger.info("Generating email for %s.", label)
-            body = generate_email(claude, config, lead)
-            subject = build_subject(config, lead)
-        except Exception:  # noqa: BLE001 - log and continue to next lead
+            kind = "follow-up" if is_follow_up(sponsor) else "outreach"
+            logger.info("Generating %s email for %s.", kind, label)
+            body = generate_email(claude, config, sponsor)
+            subject = build_subject(config, sponsor)
+        except Exception:  # noqa: BLE001 - log and continue to next sponsor
             logger.exception("Failed to generate email for %s.", label)
             failed_count += 1
             continue
 
         if config.dry_run:
-            print(f"\n{'=' * 70}\nTo: {lead['email']}\nSubject: {subject}\n{'-' * 70}")
+            print(f"\n{'=' * 70}\nTo: {sponsor['email']}\nSubject: {subject}\n{'-' * 70}")
             print(body)
             sent_count += 1
             continue
 
         try:
-            send_email(gmail, lead["email"], subject, body)
-            record_sent(config.sent_log, lead, subject)
-            logger.info("Sent to %s.", lead["email"])
+            send_email(gmail, sponsor["email"], subject, body)
+            record_sent(config.sent_log, sponsor, subject)
+            mark_contacted(sponsor, config.follow_up_days, today)
+            save_sponsors(config.sponsors_file, sponsors)
+            already_sent.add(sponsor["email"])
+            logger.info("Sent to %s.", sponsor["email"])
             sent_count += 1
-        except Exception:  # noqa: BLE001 - log and continue to next lead
-            logger.exception("Failed to send email to %s.", lead["email"])
+        except Exception:  # noqa: BLE001 - log and continue to next sponsor
+            logger.exception("Failed to send email to %s.", sponsor["email"])
             failed_count += 1
             continue
 
